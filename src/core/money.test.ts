@@ -5,9 +5,11 @@ import {
   formatBp,
   formatNumber,
   formatToman,
+  multiplyDivideRound,
   parseAmount,
   parseScaled,
   roundDiv,
+  safeMul,
   toLatinDigits,
   toPersianDigits,
 } from './money';
@@ -23,6 +25,12 @@ describe('roundDiv', () => {
 
   it('throws on zero divisor', () => {
     expect(() => roundDiv(1, 0)).toThrow(RangeError);
+  });
+
+  it('uses exact integer intermediates near the safe integer limit', () => {
+    expect(roundDiv(Number.MAX_SAFE_INTEGER, 2)).toBe(4_503_599_627_370_496);
+    expect(multiplyDivideRound(9_000_000_000_000_000, 2, 2)).toBe(9_000_000_000_000_000);
+    expect(() => safeMul(1_000_000_000, 10_000_000)).toThrow(RangeError);
   });
 });
 
@@ -50,11 +58,14 @@ describe('parsing', () => {
     expect(parseAmount(' 1,250,000 ')).toBe(1250000);
     expect(parseAmount('abc')).toBeNull();
     expect(parseAmount('')).toBeNull();
+    expect(parseAmount('9007199254740992')).toBeNull();
   });
 
   it('scales decimal input', () => {
     expect(parseScaled('0.3712', 10000)).toBe(3712);
     expect(parseScaled('۱٫۵', 1000)).toBe(1500);
+    expect(parseScaled('0.00005', 10000)).toBe(1);
+    expect(parseScaled('1.2.3', 1000)).toBeNull();
   });
 });
 
