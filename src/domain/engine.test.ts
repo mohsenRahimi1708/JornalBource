@@ -116,7 +116,7 @@ describe('FIFO', () => {
 });
 
 describe('guards', () => {
-  it('reports an oversell and clamps the quantity', () => {
+  it('reports and ignores an oversell without silently reducing its quantity', () => {
     const txs = [
       tx({ type: 'buy', quantity: 100, unitPrice: 1000, date: '2026-01-10' }),
       tx({ type: 'sell', quantity: 150, unitPrice: 1200, date: '2026-01-12' }),
@@ -124,8 +124,8 @@ describe('guards', () => {
     const ledger = buildLedger(txs, 'average');
     expect(ledger.issues).toHaveLength(1);
     expect(ledger.issues[0].kind).toBe('oversell');
-    expect(ledger.sells[0].quantity).toBe(100);
-    expect(ledger.positions).toHaveLength(0);
+    expect(ledger.sells).toHaveLength(0);
+    expect(ledger.positions[0].quantity).toBe(100);
   });
 
   it('ignores a sale with no stock', () => {
@@ -173,6 +173,19 @@ describe('guards', () => {
     ];
     const ledger = buildLedger(txs, 'average');
     expect(ledger.sells[0].realizedPnl).toBe(1_000_000_000_000);
+  });
+
+  it('rejects an overflowing transaction without partially changing the position', () => {
+    const txs = [
+      tx({ type: 'buy', quantity: 1, unitPrice: Number.MAX_SAFE_INTEGER, date: '2026-01-10' }),
+      tx({ type: 'buy', quantity: 1, unitPrice: 1, date: '2026-01-11' }),
+    ];
+    const ledger = buildLedger(txs, 'average');
+    expect(ledger.issues).toHaveLength(1);
+    expect(ledger.issues[0].kind).toBe('invalid');
+    expect(ledger.positions).toHaveLength(1);
+    expect(ledger.positions[0].quantity).toBe(1);
+    expect(ledger.positions[0].costBasis).toBe(Number.MAX_SAFE_INTEGER);
   });
 
   it('records a break-even exit', () => {

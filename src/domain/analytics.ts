@@ -8,7 +8,7 @@
  *  - "execution" (اجرا) = one buy or sell transaction record.
  */
 import { formatJalali, jalaliMonthKey, jalaliYear, toJalali, JALALI_MONTHS, weekStart } from '../core/jalali';
-import { roundDiv } from '../core/money';
+import { multiplyDivideRound, roundDiv, safeAdd } from '../core/money';
 import type { Cycle, Ledger, PositionView, SellRecord } from './engine';
 import { type EmotionId, type Strategy, type Transaction, EMOTIONS, emotionLabel } from './types';
 
@@ -50,17 +50,17 @@ export function computePerformance(cycles: Cycle[]): Performance {
   for (const c of sorted) {
     if (c.realizedPnl > 0) {
       wins += 1;
-      grossProfit += c.realizedPnl;
+      grossProfit = safeAdd(grossProfit, c.realizedPnl);
     } else if (c.realizedPnl < 0) {
       losses += 1;
-      grossLoss += -c.realizedPnl;
+      grossLoss = safeAdd(grossLoss, -c.realizedPnl);
     } else {
       breakEven += 1;
     }
     if (!best || c.realizedPnl > best.realizedPnl) best = c;
     if (!worst || c.realizedPnl < worst.realizedPnl) worst = c;
     if (c.holdingDays >= 0) {
-      holdingSum += c.holdingDays;
+      holdingSum = safeAdd(holdingSum, c.holdingDays);
       holdingCount += 1;
     }
   }
@@ -90,33 +90,33 @@ export function computePerformance(cycles: Cycle[]): Performance {
   let maxDrawdown = 0;
   let maxDrawdownBp: number | null = null;
   for (const c of sorted) {
-    running += c.realizedPnl;
+    running = safeAdd(running, c.realizedPnl);
     cumulative.push(running);
     if (running > peak) {
       peak = running;
     } else {
-      const dd = peak - running;
+      const dd = safeAdd(peak, -running);
       if (dd > maxDrawdown) maxDrawdown = dd;
       if (peak > 0) {
-        const bp = roundDiv(dd * 10000, peak);
+        const bp = multiplyDivideRound(dd, 10000, peak);
         if (maxDrawdownBp === null || bp > maxDrawdownBp) maxDrawdownBp = bp;
       }
     }
   }
 
   const trades = sorted.length;
-  const netPnl = grossProfit - grossLoss;
+  const netPnl = safeAdd(grossProfit, -grossLoss);
 
   return {
     trades,
     wins,
     losses,
     breakEven,
-    winRateBp: trades ? roundDiv(wins * 10000, trades) : null,
+    winRateBp: trades ? multiplyDivideRound(wins, 10000, trades) : null,
     grossProfit,
     grossLoss,
     netPnl,
-    profitFactorBp: grossLoss > 0 ? roundDiv(grossProfit * 10000, grossLoss) : null,
+    profitFactorBp: grossLoss > 0 ? multiplyDivideRound(grossProfit, 10000, grossLoss) : null,
     avgWin: wins ? roundDiv(grossProfit, wins) : 0,
     avgLoss: losses ? roundDiv(grossLoss, losses) : 0,
     maxConsecutiveWins: maxWin,
@@ -150,7 +150,7 @@ export function monthlySeries(sells: SellRecord[]): MonthPoint[] {
       pnl: 0,
       trades: 0,
     };
-    point.pnl += s.realizedPnl;
+    point.pnl = safeAdd(point.pnl, s.realizedPnl);
     point.trades += 1;
     map.set(key, point);
   }
@@ -167,7 +167,7 @@ export function dailySeries(sells: SellRecord[]): DayPoint[] {
   const map = new Map<string, DayPoint>();
   for (const s of sells) {
     const point = map.get(s.date) ?? { date: s.date, label: formatJalali(s.date), pnl: 0 };
-    point.pnl += s.realizedPnl;
+    point.pnl = safeAdd(point.pnl, s.realizedPnl);
     map.set(s.date, point);
   }
   return [...map.values()].sort((a, b) => (a.date < b.date ? -1 : 1));
@@ -210,29 +210,29 @@ export function symbolStats(ledger: Ledger): SymbolStat[] {
 
   for (const c of ledger.cycles) {
     const s = entry(c.instrumentId);
-    s.netPnl += c.realizedPnl;
+    s.netPnl = safeAdd(s.netPnl, c.realizedPnl);
     s.trades += 1;
     s.completed += 1;
     if (c.realizedPnl > 0) s.wins += 1;
   }
   for (const [instrumentId, total] of ledger.totals) {
     const s = entry(instrumentId);
-    s.bought += total.bought;
-    s.sold += total.sold;
+    s.bought = safeAdd(s.bought, total.bought);
+    s.sold = safeAdd(s.sold, total.sold);
   }
   for (const s of map.values()) {
-    s.winRateBp = s.trades ? roundDiv(s.wins * 10000, s.trades) : null;
+    s.winRateBp = s.trades ? multiplyDivideRound(s.wins, 10000, s.trades) : null;
     const cycles = ledger.cycles.filter((c) => c.instrumentId === s.instrumentId);
     const withReturn = cycles.filter((c) => c.returnBp !== null);
     s.avgReturnBp = withReturn.length
       ? roundDiv(
-          withReturn.reduce((sum, c) => sum + (c.returnBp ?? 0), 0),
+          withReturn.reduce((sum, c) => safeAdd(sum, c.returnBp ?? 0), 0),
           withReturn.length,
         )
       : null;
     s.avgHoldingDays = cycles.length
       ? roundDiv(
-          cycles.reduce((sum, c) => sum + c.holdingDays, 0),
+          cycles.reduce((sum, c) => safeAdd(sum, c.holdingDays), 0),
           cycles.length,
         )
       : null;
@@ -280,12 +280,12 @@ export function strategyStats(ledger: Ledger, strategies: Strategy[], transactio
         avgPnl: 0,
       };
     stat.executions += 1;
-    stat.realized += sell.realizedPnl;
+    stat.realized = safeAdd(stat.realized, sell.realizedPnl);
     if (sell.realizedPnl > 0) stat.wins += 1;
     map.set(strategyId, stat);
   }
   for (const stat of map.values()) {
-    stat.winRateBp = stat.executions ? roundDiv(stat.wins * 10000, stat.executions) : null;
+    stat.winRateBp = stat.executions ? multiplyDivideRound(stat.wins, 10000, stat.executions) : null;
     stat.avgPnl = stat.executions ? roundDiv(stat.realized, stat.executions) : 0;
   }
   return [...map.values()].sort((a, b) => b.realized - a.realized);
@@ -362,26 +362,26 @@ export function emotionAnalytics(
       const stat = map.get(tx.emotion);
       if (stat) {
         stat.count += 1;
-        stat.totalPnl += sell.realizedPnl;
+        stat.totalPnl = safeAdd(stat.totalPnl, sell.realizedPnl);
         if (sell.realizedPnl > 0) stat.wins += 1;
         if (typeof tx.emotionIntensity === 'number') {
-          intensitySum.set(tx.emotion, (intensitySum.get(tx.emotion) ?? 0) + tx.emotionIntensity);
+          intensitySum.set(tx.emotion, safeAdd(intensitySum.get(tx.emotion) ?? 0, tx.emotionIntensity));
           intensityCount.set(tx.emotion, (intensityCount.get(tx.emotion) ?? 0) + 1);
         }
       }
     }
     if (tx.plannedExit === true) {
       planned += 1;
-      plannedPnl += sell.realizedPnl;
+      plannedPnl = safeAdd(plannedPnl, sell.realizedPnl);
       if (sell.returnBp !== null) {
-        plannedReturnSum += sell.returnBp;
+        plannedReturnSum = safeAdd(plannedReturnSum, sell.returnBp);
         plannedReturnCount += 1;
       }
     } else if (tx.plannedExit === false) {
       unplanned += 1;
-      unplannedPnl += sell.realizedPnl;
+      unplannedPnl = safeAdd(unplannedPnl, sell.realizedPnl);
       if (sell.returnBp !== null) {
-        unplannedReturnSum += sell.returnBp;
+        unplannedReturnSum = safeAdd(unplannedReturnSum, sell.returnBp);
         unplannedReturnCount += 1;
       }
     }
@@ -393,7 +393,7 @@ export function emotionAnalytics(
   }
 
   for (const stat of map.values()) {
-    stat.winRateBp = stat.count ? roundDiv(stat.wins * 10000, stat.count) : null;
+    stat.winRateBp = stat.count ? multiplyDivideRound(stat.wins, 10000, stat.count) : null;
     stat.avgPnl = stat.count ? roundDiv(stat.totalPnl, stat.count) : 0;
     const ic = intensityCount.get(stat.emotion) ?? 0;
     stat.avgIntensity = ic ? roundDiv(intensitySum.get(stat.emotion) ?? 0, ic) : null;
@@ -407,7 +407,7 @@ export function emotionAnalytics(
     sells,
     planned,
     unplanned,
-    plannedBp: planned + unplanned ? roundDiv(planned * 10000, planned + unplanned) : null,
+    plannedBp: planned + unplanned ? multiplyDivideRound(planned, 10000, planned + unplanned) : null,
     plannedPnl,
     unplannedPnl,
     stopFollowed,
@@ -444,8 +444,8 @@ export function buildInsights(
 
   if (discipline.planned + discipline.unplanned >= minSample) {
     if (discipline.planned > 0 && discipline.unplanned > 0) {
-      const plannedAvg = Math.round(discipline.plannedPnl / discipline.planned);
-      const unplannedAvg = Math.round(discipline.unplannedPnl / discipline.unplanned);
+      const plannedAvg = roundDiv(discipline.plannedPnl, discipline.planned);
+      const unplannedAvg = roundDiv(discipline.unplannedPnl, discipline.unplanned);
       if (plannedAvg > unplannedAvg) {
         out.push({
           id: 'planned-better',
@@ -487,7 +487,7 @@ export function buildInsights(
   const worst = perf.worst;
   if (worst && perf.trades >= minSample && worst.realizedPnl < 0) {
     const totalLoss = perf.grossLoss || 1;
-    const share = Math.round((Math.abs(worst.realizedPnl) / totalLoss) * 100);
+    const share = multiplyDivideRound(Math.abs(worst.realizedPnl), 100, totalLoss);
     if (share >= 40) {
       out.push({
         id: 'single-big-loss',
@@ -499,8 +499,7 @@ export function buildInsights(
   }
 
   if (perf.trades >= minSample && perf.avgLoss > 0 && perf.avgWin > 0) {
-    const ratio = perf.avgWin / perf.avgLoss;
-    if (ratio < 1 && (perf.winRateBp ?? 0) < 6000) {
+    if (perf.avgWin < perf.avgLoss && (perf.winRateBp ?? 0) < 6000) {
       out.push({
         id: 'risk-reward',
         text: 'میانگین سود شما از میانگین زیان کمتر است و نرخ برد هم پایین است؛ نسبت سود به زیان را بهبود دهید.',
@@ -535,7 +534,7 @@ export function periodTotals(ledger: Ledger, today: string): PeriodTotals {
   const year = jalaliYear(today);
   const monthKey = jalaliMonthKey(today);
   const sum = (predicate: (date: string) => boolean) =>
-    ledger.sells.filter((s) => predicate(s.date)).reduce((a, s) => a + s.realizedPnl, 0);
+    ledger.sells.filter((s) => predicate(s.date))    .reduce((a, s) => safeAdd(a, s.realizedPnl), 0);
 
   return {
     today: sum((d) => d === today),
@@ -569,13 +568,13 @@ export function buildSummary(
   const perf = computePerformance(ledger.cycles);
   const pricedPositions = positions.filter((p) => p.unrealizedPnl !== null);
   const unrealized = pricedPositions.length
-    ? pricedPositions.reduce((sum, p) => sum + (p.unrealizedPnl ?? 0), 0)
+    ? pricedPositions.reduce((sum, p) => safeAdd(sum, p.unrealizedPnl ?? 0), 0)
     : null;
-  const invested = positions.reduce((sum, p) => sum + p.costBasis, 0);
+  const invested = positions.reduce((sum, p) => safeAdd(sum, p.costBasis), 0);
   const portfolioValue = pricesValue(positions);
-  const totalPnl = unrealized === null ? null : realized + unrealized;
-  const totalCost = invested + ledger.sells.reduce((sum, s) => sum + s.costBasis, 0);
-  const totalReturnBp = totalPnl !== null && totalCost > 0 ? roundDiv(totalPnl * 10000, totalCost) : null;
+  const totalPnl = unrealized === null ? null : safeAdd(realized, unrealized);
+  const totalCost = safeAdd(invested, ledger.sells.reduce((sum, s) => safeAdd(sum, s.costBasis), 0));
+  const totalReturnBp = totalPnl !== null && totalCost > 0 ? multiplyDivideRound(totalPnl, 10000, totalCost) : null;
   const stats = symbolStats(ledger).filter((s) => s.trades > 0);
 
   const { discipline } = emotionAnalytics(ledger, transactions);
@@ -597,7 +596,7 @@ export function buildSummary(
 function pricesValue(positions: PositionView[]): number | null {
   const priced = positions.filter((p) => p.marketValue !== null);
   if (!priced.length) return null;
-  return priced.reduce((sum, p) => sum + (p.marketValue ?? 0), 0);
+  return priced.reduce((sum, p) => safeAdd(sum, p.marketValue ?? 0), 0);
 }
 
 export function cycleTradeEmotion(transactions: Transaction[], cycle: Cycle): string {

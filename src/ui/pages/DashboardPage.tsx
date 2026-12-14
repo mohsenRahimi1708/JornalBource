@@ -4,6 +4,7 @@ import { BarChart, Card, Empty, Kpi, LineChart } from '../components';
 import { buildInsights, monthlySeries, periodTotals } from '../../domain/analytics';
 import type { PageId } from '../App';
 import { toJalali, JALALI_MONTHS } from '../../core/jalali';
+import { KPI_DEFS } from '../../domain/types';
 
 export function DashboardPage({ navigate }: { navigate: (page: PageId, sub?: string) => void }) {
   const { db, summary, ledger, portfolio, cash, fmt, symbolOf } = useStore();
@@ -15,6 +16,47 @@ export function DashboardPage({ navigate }: { navigate: (page: PageId, sub?: str
   const cumulative = summary.perf.cumulative;
 
   const tone = (v: number) => (v > 0 ? 'pos' : v < 0 ? 'neg' : '');
+  const kpiValues: Record<string, { value: string; tone?: 'pos' | 'neg'; note?: string }> = {
+    invested: { value: fmt.toman(summary.invested), note: 'بهای تمام‌شده موقعیت‌های باز' },
+    portfolioValue: { value: portfolio.totalValue === null ? '—' : fmt.toman(portfolio.totalValue) },
+    realized: {
+      value: formatSignedToman(summary.realized, fmt.digits),
+      tone: tone(summary.realized) || undefined,
+      note: `${fmt.n(summary.perf.trades)} معامله بسته‌شده`,
+    },
+    unrealized: {
+      value: summary.unrealized === null ? 'قیمت ثبت نشده' : formatSignedToman(summary.unrealized, fmt.digits),
+      tone: summary.unrealized === null ? undefined : tone(summary.unrealized) || undefined,
+      note: portfolio.unpricedCount ? `${fmt.n(portfolio.unpricedCount)} نماد بدون قیمت` : undefined,
+    },
+    totalPnl: {
+      value: summary.totalPnl === null ? '—' : formatSignedToman(summary.totalPnl, fmt.digits),
+      tone: summary.totalPnl === null ? undefined : tone(summary.totalPnl) || undefined,
+      note: summary.totalPnl === null ? 'برای محاسبه، قیمت روز را ثبت کنید' : undefined,
+    },
+    returnPct: {
+      value: summary.totalReturnBp === null ? '—' : fmt.bp(summary.totalReturnBp),
+      tone: tone(summary.totalReturnBp ?? 0) || undefined,
+    },
+    closedTrades: { value: fmt.n(summary.perf.trades) },
+    winRate: {
+      value: summary.perf.winRateBp === null ? '—' : fmt.bp(summary.perf.winRateBp),
+      note: `${fmt.n(summary.perf.wins)} برد از ${fmt.n(summary.perf.trades)} معامله`,
+    },
+    avgWin: { value: fmt.toman(summary.perf.avgWin) },
+    avgLoss: { value: fmt.toman(summary.perf.avgLoss), tone: summary.perf.avgLoss ? 'neg' : undefined },
+    bestSymbol: { value: summary.bestSymbol ?? '—' },
+    worstSymbol: { value: summary.worstSymbol ?? '—' },
+    cash: {
+      value: !db.settings.cashEnabled || cash.cash === null ? 'خاموش' : fmt.toman(cash.cash),
+      note: db.settings.cashEnabled ? 'بر اساس موجودی اولیه' : 'برای نمایش، محاسبه نقد را فعال کنید',
+    },
+    discipline: {
+      value: summary.disciplineBp === null ? '—' : fmt.bp(summary.disciplineBp),
+      note: 'درصد خروج‌های طبق برنامه',
+    },
+  };
+  const visibleKpis = KPI_DEFS.filter((item) => db.settings.visibleKpis.includes(item.id));
 
   return (
     <>
@@ -35,46 +77,29 @@ export function DashboardPage({ navigate }: { navigate: (page: PageId, sub?: str
 
       <div className="page-grid">
         <div className="cols-4" style={{ display: 'grid', gap: 16 }}>
-          <Kpi
-            label="سود/زیان محقق‌شده"
-            value={formatSignedToman(summary.realized, fmt.digits)}
-            tone={summary.realized > 0 ? 'pos' : summary.realized < 0 ? 'neg' : undefined}
-            note={`${fmt.n(summary.perf.trades)} معامله بسته‌شده`}
-          />
-          <Kpi
-            label="سود/زیان محقق‌نشده"
-            value={summary.unrealized === null ? 'قیمت ثبت نشده' : formatSignedToman(summary.unrealized, fmt.digits)}
-            tone={summary.unrealized === null ? undefined : summary.unrealized > 0 ? 'pos' : summary.unrealized < 0 ? 'neg' : undefined}
-            note={
-              !portfolio.positions.length
-                ? 'هنوز موقعیت بازی ندارید'
-                : portfolio.unpricedCount
-                  ? `${fmt.n(portfolio.unpricedCount)} نماد بدون قیمت`
-                  : 'همه نمادها قیمت دارند'
-            }
-          />
-          <Kpi
-            label="ارزش فعلی سبد"
-            value={portfolio.totalValue === null ? '—' : fmt.toman(portfolio.totalValue)}
-            note={`بهای تمام‌شده: ${fmt.toman(portfolio.totalCost)}`}
-          />
-          <Kpi
-            label="بازدهی کل"
-            value={summary.totalReturnBp === null ? '—' : fmt.bp(summary.totalReturnBp)}
-            tone={(summary.totalReturnBp ?? 0) > 0 ? 'pos' : (summary.totalReturnBp ?? 0) < 0 ? 'neg' : undefined}
-            note={summary.totalPnl === null ? 'برای محاسبه، قیمت روز را ثبت کنید' : `سود/زیان کل: ${formatSignedToman(summary.totalPnl, fmt.digits)}`}
-          />
+          {visibleKpis.length ? visibleKpis.map((item) => (
+            <Kpi
+              key={item.id}
+              label={item.label}
+              value={kpiValues[item.id]?.value ?? '—'}
+              tone={kpiValues[item.id]?.tone}
+              note={kpiValues[item.id]?.note}
+            />
+          )) : (
+            <Card className="span-4">
+              <Empty>
+                شاخصی برای داشبورد انتخاب نشده است.{' '}
+                <button type="button" className="btn btn-sm" onClick={() => navigate('settings')}>تنظیم شاخص‌ها</button>
+              </Empty>
+            </Card>
+          )}
         </div>
 
         <div className="cols-4" style={{ display: 'grid', gap: 16 }}>
           <Kpi label="سود امروز" value={formatSignedToman(periods.today, fmt.digits)} tone={tone(periods.today) || undefined} />
           <Kpi label="سود این هفته" value={formatSignedToman(periods.week, fmt.digits)} tone={tone(periods.week) || undefined} />
           <Kpi label="سود این ماه" value={formatSignedToman(periods.month, fmt.digits)} tone={tone(periods.month) || undefined} />
-          <Kpi
-            label={db.settings.cashEnabled ? 'موجودی نقد' : 'نرخ برد'}
-            value={db.settings.cashEnabled && cash.cash !== null ? fmt.toman(cash.cash) : summary.perf.winRateBp === null ? '—' : fmt.bp(summary.perf.winRateBp)}
-            note={db.settings.cashEnabled ? 'بر اساس موجودی اولیه' : `${fmt.n(summary.perf.wins)} برد از ${fmt.n(summary.perf.trades)} معامله`}
-          />
+          <Kpi label="سود امسال" value={formatSignedToman(periods.year, fmt.digits)} tone={tone(periods.year) || undefined} />
         </div>
 
         <div className="page-grid cols-2">

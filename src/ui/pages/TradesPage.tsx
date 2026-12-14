@@ -6,12 +6,14 @@ import {
   feeFor,
   formatSignedToman,
   parseAmount,
-  toLatinDigits,
+  safeMul,
   toPersianDigits,
 } from '../../core/money';
 import { formatJalali, parseJalali, todayIso, nowTime } from '../../core/jalali';
 import { EMOTIONS, MARKETS, uid } from '../../domain/types';
 import type { EmotionId, Market, Transaction, TransactionType, Tri } from '../../domain/types';
+import { buildLedger, transactionNet } from '../../domain/engine';
+import { matchesTransactionSearch } from '../../domain/search';
 
 type Filter = 'all' | 'buy' | 'sell';
 
@@ -94,6 +96,17 @@ function draftFrom(tx: Transaction): TxDraft {
   };
 }
 
+function grossFromDraft(quantityText: string, priceText: string): number | null {
+  const quantity = parseAmount(quantityText);
+  const price = parseAmount(priceText);
+  if (quantity === null || price === null) return null;
+  try {
+    return safeMul(quantity, price);
+  } catch {
+    return null;
+  }
+}
+
 export function TradesPage({ autoNew = false }: { autoNew?: boolean }) {
   const { db, fmt, ledger, symbolOf, saveTransaction, removeTransaction, addInstrument } = useStore();
   const [filter, setFilter] = useState<Filter>('all');
@@ -102,19 +115,17 @@ export function TradesPage({ autoNew = false }: { autoNew?: boolean }) {
   const [showInstrument, setShowInstrument] = useState(false);
   const [inst, setInst] = useState({ symbol: '', companyName: '', market: 'bourse' as Market, sector: '' });
   const [error, setError] = useState('');
+  const [pageError, setPageError] = useState('');
+  const instrumentsById = useMemo(() => new Map(db.instruments.map((i) => [i.id, i] as const)), [db.instruments]);
+  const strategiesById = useMemo(() => new Map(db.strategies.map((s) => [s.id, s] as const)), [db.strategies]);
 
   const rows = useMemo(() => {
-    const q = toLatinDigits(query.trim());
     return db.transactions
       .filter((t) => (filter === 'all' ? true : t.type === filter))
-      .filter((t) => {
-        if (!q) return true;
-        const symbol = symbolOf(t.instrumentId);
-        return symbol.includes(q) || t.date.includes(q) || formatJalali(t.date).includes(q);
-      })
+      .filter((t) => matchesTransactionSearch(t, query, instrumentsById, strategiesById))
       .slice()
       .sort((a, b) => (a.date === b.date ? (a.createdAt < b.createdAt ? 1 : -1) : a.date < b.date ? 1 : -1));
-  }, [db.transactions, filter, query, symbolOf]);
+  }, [db.transactions, filter, query, instrumentsById, strategiesById]);
 
   const sellByTx = new Map(ledger.sells.map((s) => [s.txId, s]));
 
@@ -140,13 +151,23 @@ export function TradesPage({ autoNew = false }: { autoNew?: boolean }) {
       setError('قیمت واحد معتبر نیست.');
       return;
     }
+    let gross: number;
+    try {
+      gross = safeMul(quantity, unitPrice);
+    } catch {
+      setError('ارزش معامله از محدوده امن محاسباتی بیشتر است.');
+      return;
+    }
     if (draft.type === 'sell' && !draft.emotion) {
       setError('برای فروش، ثبت احساس الزامی است.');
       return;
     }
-    const gross = quantity * unitPrice;
     const autoFee = feeFor(gross, db.settings.fees, draft.type);
-    const fees = draft.autoFee ? autoFee : parseAmount(draft.feesText) ?? 0;
+    const fees = draft.autoFee ? autoFee : draft.feesText.trim() ? parseAmount(draft.feesText) : 0;
+    if (fees === null) {
+      setError('مبلغ کارمزد معتبر یا در محدوده مجاز نیست.');
+      return;
+    }
     const existing = db.transactions.find((t) => t.id === draft.id);
     const now = new Date().toISOString();
     const tx: Transaction = {
@@ -175,7 +196,29 @@ export function TradesPage({ autoNew = false }: { autoNew?: boolean }) {
     };
     if (draft.type === 'buy') tx.buyReason = draft.reason;
     else tx.sellReason = draft.reason;
+
+    const candidateTransactions = [...db.transactions.filter((item) => item.id !== tx.id), tx];
+    let candidateLedger: ReturnType<typeof buildLedger>;
+    try {
+      candidateLedger = buildLedger(candidateTransactions, db.settings.costMethod);
+    } catch (cause) {
+      if (cause instanceof RangeError) {
+        setError('جمع یا ارزش معاملات از محدوده امن محاسباتی بیشتر است.');
+        return;
+      }
+      throw cause;
+    }
+    const previousIssues = new Set(ledger.issues.map((issue) => `${issue.transactionId}:${issue.kind}`));
+    const introducedIssue = candidateLedger.issues.find(
+      (issue) => issue.transactionId === tx.id || !previousIssues.has(`${issue.transactionId}:${issue.kind}`),
+    );
+    if (introducedIssue || candidateLedger.issues.length > ledger.issues.length) {
+      setError(introducedIssue?.message ?? 'این تغییر باعث ایجاد خطای موجودی در دفتر معاملات می‌شود.');
+      return;
+    }
+
     saveTransaction(tx);
+    setPageError('');
     setDraft(null);
   };
 
@@ -200,7 +243,6 @@ export function TradesPage({ autoNew = false }: { autoNew?: boolean }) {
   const exportCsv = () => {
     const header = ['تاریخ', 'نماد', 'نوع', 'تعداد', 'قیمت واحد', 'کارمزد', 'ارزش کل', 'استراتژی', 'احساس', 'یادداشت'];
     const lines = rows.map((t) => {
-      const gross = t.quantity * t.unitPrice;
       return [
         formatJalali(t.date),
         symbolOf(t.instrumentId),
@@ -208,7 +250,7 @@ export function TradesPage({ autoNew = false }: { autoNew?: boolean }) {
         t.quantity,
         t.unitPrice,
         t.fees,
-        t.type === 'buy' ? gross + t.fees : gross - t.fees,
+        transactionNet(t),
         db.strategies.find((s) => s.id === t.strategyId)?.name ?? '',
         t.emotion ? EMOTIONS.find((e) => e.id === t.emotion)?.label ?? '' : '',
         (t.notes ?? '').replace(/[\r\n]+/g, ' '),
@@ -233,6 +275,8 @@ export function TradesPage({ autoNew = false }: { autoNew?: boolean }) {
         </div>
       </header>
 
+      {pageError && <p className="error-text" role="alert" style={{ marginBottom: 12 }}>{pageError}</p>}
+
       <Card>
         <div className="row-between" style={{ marginBottom: 12 }}>
           <Tabs
@@ -247,7 +291,7 @@ export function TradesPage({ autoNew = false }: { autoNew?: boolean }) {
           <input
             className="input"
             style={{ maxWidth: 260 }}
-            placeholder="جستجوی نماد یا تاریخ…"
+            placeholder="جستجو در نماد، تاریخ، شرکت، استراتژی، احساس و یادداشت…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             aria-label="جستجو"
@@ -294,7 +338,28 @@ export function TradesPage({ autoNew = false }: { autoNew?: boolean }) {
                           className="btn btn-sm btn-ghost"
                           style={{ color: 'var(--danger)' }}
                           onClick={() => {
-                            if (window.confirm('این معامله حذف شود؟')) removeTransaction(t.id);
+                            if (!window.confirm('این معامله حذف شود؟')) return;
+                            const candidate = db.transactions.filter((item) => item.id !== t.id);
+                            let candidateLedger: ReturnType<typeof buildLedger>;
+                            try {
+                              candidateLedger = buildLedger(candidate, db.settings.costMethod);
+                            } catch (cause) {
+                              if (cause instanceof RangeError) {
+                                setPageError('جمع یا ارزش معاملات از محدوده امن محاسباتی بیشتر است.');
+                                return;
+                              }
+                              throw cause;
+                            }
+                            const previousIssues = new Set(ledger.issues.map((issue) => `${issue.transactionId}:${issue.kind}`));
+                            const introducedIssue = candidateLedger.issues.find(
+                              (issue) => !previousIssues.has(`${issue.transactionId}:${issue.kind}`),
+                            );
+                            if (introducedIssue || candidateLedger.issues.length > ledger.issues.length) {
+                              setPageError('حذف این معامله باعث می‌شود یک فروش از موجودی بیشتر شود. ابتدا معاملات وابسته را اصلاح کنید.');
+                              return;
+                            }
+                            setPageError('');
+                            removeTransaction(t.id);
                           }}
                         >
                           حذف
@@ -418,7 +483,9 @@ export function TradesPage({ autoNew = false }: { autoNew?: boolean }) {
                   disabled={draft.autoFee}
                   value={
                     draft.autoFee
-                      ? String(feeFor((parseAmount(draft.quantityText) ?? 0) * (parseAmount(draft.unitPriceText) ?? 0), db.settings.fees, draft.type))
+                      ? String(grossFromDraft(draft.quantityText, draft.unitPriceText) === null
+                        ? '—'
+                        : feeFor(grossFromDraft(draft.quantityText, draft.unitPriceText) ?? 0, db.settings.fees, draft.type))
                       : draft.feesText
                   }
                   onChange={(e) => setDraft({ ...draft, feesText: e.target.value })}
@@ -508,7 +575,9 @@ export function TradesPage({ autoNew = false }: { autoNew?: boolean }) {
           </div>
 
           <p className="hint" style={{ marginTop: 12 }}>
-            ارزش کل: {toPersianDigits(String((parseAmount(draft.quantityText) ?? 0) * (parseAmount(draft.unitPriceText) ?? 0)))}
+            ارزش کل: {grossFromDraft(draft.quantityText, draft.unitPriceText) === null
+              ? '—'
+              : toPersianDigits(String(grossFromDraft(draft.quantityText, draft.unitPriceText)))}
             {' '}تومان
           </p>
           {error && <p className="error-text">{error}</p>}

@@ -24,12 +24,36 @@ export function toLatinDigits(text: string): string {
     .replace(/[٠-٩]/g, (d) => String(AR_DIGITS.indexOf(d)));
 }
 
-/** Integer division with round-half-away-from-zero. Deterministic for our value range. */
-export function roundDiv(a: number, b: number): number {
-  if (b === 0) throw new RangeError('division by zero');
-  const negative = a < 0 !== b < 0;
-  const q = Math.floor((Math.abs(a) * 2 + Math.abs(b)) / (Math.abs(b) * 2));
+function toSafeNumber(value: bigint): number {
+  if (value > BigInt(Number.MAX_SAFE_INTEGER) || value < BigInt(Number.MIN_SAFE_INTEGER)) {
+    throw new RangeError('amount exceeds the safe integer range');
+  }
+  return Number(value);
+}
+
+function roundBigIntDiv(a: bigint, b: bigint): bigint {
+  if (b === 0n) throw new RangeError('division by zero');
+  const negative = (a < 0n) !== (b < 0n);
+  const absA = a < 0n ? -a : a;
+  const absB = b < 0n ? -b : b;
+  const q = (absA * 2n + absB) / (absB * 2n);
   return negative ? -q : q;
+}
+
+/** Integer division with exact round-half-away-from-zero. */
+export function roundDiv(a: number, b: number): number {
+  if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b)) {
+    throw new RangeError('division requires safe integers');
+  }
+  return toSafeNumber(roundBigIntDiv(BigInt(a), BigInt(b)));
+}
+
+/** Multiply and divide exactly, then round half away from zero. */
+export function multiplyDivideRound(a: number, b: number, divisor: number): number {
+  if (![a, b, divisor].every(Number.isSafeInteger)) {
+    throw new RangeError('calculation requires safe integers');
+  }
+  return toSafeNumber(roundBigIntDiv(BigInt(a) * BigInt(b), BigInt(divisor)));
 }
 
 export function groupThousands(intText: string): string {
@@ -82,26 +106,29 @@ export function formatCount(value: number, digits: DigitMode = 'fa'): string {
 
 /** Parse a user amount. Accepts Persian/Arabic digits, separators and spaces. */
 export function parseAmount(text: string): number | null {
-  const cleaned = toLatinDigits(String(text))
-    .replace(/[٬,\s\u200c]/g, '')
-    .replace(new RegExp(DECIMAL_SEP, 'g'), '.')
-    .replace(/[^0-9.]/g, '');
-  if (!cleaned || cleaned === '.') return null;
-  const value = Math.round(Number(cleaned));
-  if (!Number.isFinite(value)) return null;
-  return value;
+  return parseScaledInteger(text, 1);
 }
 
 /** Parse a decimal percentage (e.g. fee rate) into an integer scaled by `scale`. */
 export function parseScaled(text: string, scale = 1000): number | null {
+  return parseScaledInteger(text, scale);
+}
+
+function parseScaledInteger(text: string, scale: number): number | null {
+  if (!Number.isSafeInteger(scale) || scale <= 0) return null;
   const cleaned = toLatinDigits(String(text))
     .replace(/[٬,\s\u200c]/g, '')
     .replace(new RegExp(DECIMAL_SEP, 'g'), '.')
     .replace(/[^0-9.]/g, '');
-  if (!cleaned || cleaned === '.') return null;
-  const value = Number(cleaned);
-  if (!Number.isFinite(value)) return null;
-  return Math.round(value * scale);
+  if (!cleaned || cleaned.length > 64 || !/^\d+(?:\.\d*)?$/.test(cleaned)) return null;
+  const [whole, fraction = ''] = cleaned.split('.');
+  const denominator = 10n ** BigInt(fraction.length);
+  const numerator = BigInt(whole) * denominator + BigInt(fraction || '0');
+  try {
+    return toSafeNumber(roundBigIntDiv(numerator * BigInt(scale), denominator));
+  } catch {
+    return null;
+  }
 }
 
 export function formatScaled(value: number, scale = 1000, places = 3, digits: DigitMode = 'fa'): string {
@@ -141,16 +168,21 @@ const RATE_DENOMINATOR = 1_000_000;
 
 export function feeFor(gross: number, rules: FeeRules, side: 'buy' | 'sell'): number {
   if (gross <= 0) return 0;
-  const milli =
-    side === 'buy' ? rules.buyCommissionMilli : rules.sellCommissionMilli + rules.sellTaxMilli;
-  const fee = roundDiv(gross * milli, RATE_DENOMINATOR);
+  const milli = side === 'buy' ? rules.buyCommissionMilli : safeAdd(rules.sellCommissionMilli, rules.sellTaxMilli);
+  const fee = multiplyDivideRound(gross, milli, RATE_DENOMINATOR);
   return Math.max(fee, rules.minFee);
 }
 
 export function safeMul(a: number, b: number): number {
-  const r = a * b;
-  if (!Number.isSafeInteger(r)) {
-    throw new RangeError('amount exceeds the safe integer range');
+  if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b)) {
+    throw new RangeError('multiplication requires safe integers');
   }
-  return r;
+  return toSafeNumber(BigInt(a) * BigInt(b));
+}
+
+export function safeAdd(a: number, b: number): number {
+  if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b)) {
+    throw new RangeError('addition requires safe integers');
+  }
+  return toSafeNumber(BigInt(a) + BigInt(b));
 }

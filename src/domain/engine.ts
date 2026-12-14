@@ -10,7 +10,7 @@
  *  - fifo: oldest purchase lots are consumed first
  */
 import { dayNumberFromIso, diffDays } from '../core/jalali';
-import { roundDiv } from '../core/money';
+import { multiplyDivideRound, roundDiv, safeAdd, safeMul } from '../core/money';
 import type { CostMethod, Transaction } from './types';
 
 export type LedgerIssueKind = 'oversell' | 'invalid';
@@ -133,18 +133,17 @@ export function compareTransactions(a: Transaction, b: Transaction): number {
 }
 
 export function transactionGross(tx: Pick<Transaction, 'quantity' | 'unitPrice'>): number {
-  return tx.quantity * tx.unitPrice;
+  return safeMul(tx.quantity, tx.unitPrice);
 }
 
 export function transactionNet(tx: Transaction): number {
   const gross = transactionGross(tx);
-  return tx.type === 'buy' ? gross + tx.fees : gross - tx.fees;
+  return safeAdd(gross, tx.type === 'buy' ? tx.fees : -tx.fees);
 }
 
 export function buildLedger(transactions: Transaction[], method: CostMethod): Ledger {
   const valid = transactions
     .filter((t) => !t.deletedAt)
-    .filter((t) => t.quantity > 0 && t.unitPrice >= 0 && t.fees >= 0)
     .slice()
     .sort(compareTransactions);
 
@@ -164,11 +163,46 @@ export function buildLedger(transactions: Transaction[], method: CostMethod): Le
   };
 
   for (const tx of valid) {
-    const s = stateFor(tx.instrumentId);
-    const gross = transactionGross(tx);
-    const tot = totals.get(tx.instrumentId) ?? { bought: 0, sold: 0 };
+    if (
+      !Number.isSafeInteger(tx.quantity) ||
+      tx.quantity <= 0 ||
+      !Number.isSafeInteger(tx.unitPrice) ||
+      tx.unitPrice < 0 ||
+      !Number.isSafeInteger(tx.fees) ||
+      tx.fees < 0
+    ) {
+      issues.push({
+        transactionId: tx.id,
+        kind: 'invalid',
+        message: 'مقادیر معامله باید اعداد صحیح و در محدوده مجاز باشند؛ این معامله محاسبه نشد.',
+      });
+      continue;
+    }
 
-    if (tx.type === 'buy') {
+    let gross: number;
+    try {
+      gross = transactionGross(tx);
+    } catch {
+      issues.push({
+        transactionId: tx.id,
+        kind: 'invalid',
+        message: 'مبلغ معامله از محدوده امن محاسباتی بیشتر است؛ این معامله محاسبه نشد.',
+      });
+      continue;
+    }
+
+    const current = stateFor(tx.instrumentId);
+    const s: State = {
+      ...current,
+      lots: current.lots.map((lot) => ({ ...lot })),
+      cycleSellIds: [...current.cycleSellIds],
+    };
+    const tot = { ...(totals.get(tx.instrumentId) ?? { bought: 0, sold: 0 }) };
+    const sellsBefore = sells.length;
+    const cyclesBefore = cycles.length;
+
+    try {
+      if (tx.type === 'buy') {
       if (s.quantity === 0) {
         s.openDate = tx.date;
         s.cycleCost = 0;
@@ -179,9 +213,9 @@ export function buildLedger(transactions: Transaction[], method: CostMethod): Le
         s.cycleRealized = 0;
         s.cycleStrategyId = null;
       }
-      const lotCost = gross + tx.fees;
-      s.quantity += tx.quantity;
-      s.cost += lotCost;
+      const lotCost = safeAdd(gross, tx.fees);
+      s.quantity = safeAdd(s.quantity, tx.quantity);
+      s.cost = safeAdd(s.cost, lotCost);
       s.lots.push({
         buyId: tx.id,
         quantity: tx.quantity,
@@ -190,52 +224,49 @@ export function buildLedger(transactions: Transaction[], method: CostMethod): Le
         remainingCost: lotCost,
       });
       s.buyCount += 1;
-      s.boughtTotal += lotCost;
-      s.cycleQtyBought += tx.quantity;
+      s.boughtTotal = safeAdd(s.boughtTotal, lotCost);
+      s.cycleQtyBought = safeAdd(s.cycleQtyBought, tx.quantity);
       if (!s.cycleStrategyId && tx.strategyId) s.cycleStrategyId = tx.strategyId;
-      tot.bought += lotCost;
-    } else {
-      s.sellCount += 1;
-      tot.sold += gross;
+      tot.bought = safeAdd(tot.bought, lotCost);
+      } else {
       if (s.quantity <= 0) {
         issues.push({
           transactionId: tx.id,
           kind: 'oversell',
-          message: 'فروش بدون موجودی: این معامله در محاسبات سود لحاظ نشد.',
+          message: 'فروش بدون موجودی است؛ این معامله در محاسبات سود لحاظ نشد.',
         });
-        s.soldTotal += gross;
-        totals.set(tx.instrumentId, tot);
         continue;
       }
-      let qty = tx.quantity;
-      if (qty > s.quantity) {
+      if (tx.quantity > s.quantity) {
         issues.push({
           transactionId: tx.id,
           kind: 'oversell',
-          message: 'مقدار فروش بیشتر از موجودی بود؛ مقدار فروش تا سقف موجودی کاهش داده شد.',
+          message: 'مقدار فروش از موجودی بیشتر است؛ این معامله محاسبه نشد.',
         });
-        qty = s.quantity;
+        continue;
       }
-      const net = gross - tx.fees;
+      s.sellCount += 1;
+      const qty = tx.quantity;
+      const net = safeAdd(gross, -tx.fees);
       const allocations: Allocation[] = [];
       let costBasis = 0;
 
       if (method === 'average') {
-        costBasis = qty === s.quantity ? s.cost : roundDiv(s.cost * qty, s.quantity);
+        costBasis = qty === s.quantity ? s.cost : multiplyDivideRound(s.cost, qty, s.quantity);
         allocations.push({ buyId: null, quantity: qty, cost: costBasis });
         // keep lots consistent for weighted average by draining proportionally
         let toDrain = qty;
         for (const lot of s.lots) {
           if (toDrain === 0) break;
           const take = Math.min(lot.remaining, toDrain);
-          const part = lot.remaining === 0 ? 0 : roundDiv(lot.remainingCost * take, lot.remaining);
+          const part = lot.remaining === 0 ? 0 : multiplyDivideRound(lot.remainingCost, take, lot.remaining);
           lot.remaining -= take;
           lot.remainingCost -= part;
           toDrain -= take;
         }
         s.lots = s.lots.filter((l) => l.remaining > 0);
         s.quantity -= qty;
-        s.cost -= costBasis;
+        s.cost = safeAdd(s.cost, -costBasis);
         if (s.quantity === 0) s.cost = 0;
       } else {
         let remaining = qty;
@@ -243,7 +274,7 @@ export function buildLedger(transactions: Transaction[], method: CostMethod): Le
           if (remaining === 0) break;
           if (lot.remaining === 0) continue;
           const take = Math.min(lot.remaining, remaining);
-          const cost = take === lot.remaining ? lot.remainingCost : roundDiv(lot.remainingCost * take, lot.remaining);
+          const cost = take === lot.remaining ? lot.remainingCost : multiplyDivideRound(lot.remainingCost, take, lot.remaining);
           lot.remaining -= take;
           lot.remainingCost -= cost;
           remaining -= take;
@@ -252,12 +283,12 @@ export function buildLedger(transactions: Transaction[], method: CostMethod): Le
         }
         s.lots = s.lots.filter((l) => l.remaining > 0);
         s.quantity -= qty;
-        s.cost -= costBasis;
+        s.cost = safeAdd(s.cost, -costBasis);
         if (s.quantity === 0) s.cost = 0;
       }
 
-      const realizedPnl = net - costBasis;
-      const returnBp = costBasis > 0 ? roundDiv(realizedPnl * 10000, costBasis) : null;
+      const realizedPnl = safeAdd(net, -costBasis);
+      const returnBp = costBasis > 0 ? multiplyDivideRound(realizedPnl, 10000, costBasis) : null;
       sells.push({
         txId: tx.id,
         instrumentId: tx.instrumentId,
@@ -272,12 +303,13 @@ export function buildLedger(transactions: Transaction[], method: CostMethod): Le
         allocations,
         strategyId: tx.strategyId ?? null,
       });
-      s.cycleProceeds += net;
-      s.cycleCost += costBasis;
-      s.cycleQtySold += qty;
+      s.cycleProceeds = safeAdd(s.cycleProceeds, net);
+      s.cycleCost = safeAdd(s.cycleCost, costBasis);
+      s.cycleQtySold = safeAdd(s.cycleQtySold, qty);
       s.cycleSellIds.push(tx.id);
-      s.cycleRealized += realizedPnl;
-      s.soldTotal += net;
+      s.cycleRealized = safeAdd(s.cycleRealized, realizedPnl);
+      s.soldTotal = safeAdd(s.soldTotal, net);
+      tot.sold = safeAdd(tot.sold, gross);
 
       if (s.quantity === 0 && s.openDate) {
         cycles.push({
@@ -289,15 +321,26 @@ export function buildLedger(transactions: Transaction[], method: CostMethod): Le
           costBasis: s.cycleCost,
           proceeds: s.cycleProceeds,
           realizedPnl: s.cycleRealized,
-          returnBp: s.cycleCost > 0 ? roundDiv(s.cycleRealized * 10000, s.cycleCost) : null,
+          returnBp: s.cycleCost > 0 ? multiplyDivideRound(s.cycleRealized, 10000, s.cycleCost) : null,
           holdingDays: Math.max(0, diffDays(s.openDate, tx.date)),
           sellIds: [...s.cycleSellIds],
           strategyId: s.cycleStrategyId,
         });
         s.openDate = null;
       }
+      }
+      totals.set(tx.instrumentId, tot);
+      states.set(tx.instrumentId, s);
+    } catch (cause) {
+      if (!(cause instanceof RangeError)) throw cause;
+      sells.length = sellsBefore;
+      cycles.length = cyclesBefore;
+      issues.push({
+        transactionId: tx.id,
+        kind: 'invalid',
+        message: 'محاسبه این معامله از محدوده امن اعداد صحیح خارج شد؛ معامله در دفتر لحاظ نشد.',
+      });
     }
-    totals.set(tx.instrumentId, tot);
   }
 
   const positions: OpenPosition[] = [];
@@ -357,8 +400,8 @@ export function buildPortfolio(
 ): PortfolioView {
   const positions: PositionView[] = ledger.positions.map((p) => {
     const price = latestPrices.get(p.instrumentId) ?? null;
-    const marketValue = price ? p.quantity * price.price : null;
-    const unrealizedPnl = marketValue === null ? null : marketValue - p.costBasis;
+    const marketValue = price ? safeMul(p.quantity, price.price) : null;
+    const unrealizedPnl = marketValue === null ? null : safeAdd(marketValue, -p.costBasis);
     return {
       instrumentId: p.instrumentId,
       quantity: p.quantity,
@@ -371,21 +414,21 @@ export function buildPortfolio(
       marketValue,
       unrealizedPnl,
       unrealizedBp:
-        unrealizedPnl === null || p.costBasis === 0 ? null : roundDiv(unrealizedPnl * 10000, p.costBasis),
+        unrealizedPnl === null || p.costBasis === 0 ? null         : multiplyDivideRound(unrealizedPnl, 10000, p.costBasis),
       weightBp: null,
     };
   });
 
-  const totalCost = positions.reduce((sum, p) => sum + p.costBasis, 0);
+  const totalCost = positions.reduce((sum, p) => safeAdd(sum, p.costBasis), 0);
   const priced = positions.filter((p) => p.marketValue !== null);
-  const totalValue = priced.length ? priced.reduce((sum, p) => sum + (p.marketValue ?? 0), 0) : null;
-  const totalUnrealized = totalValue === null ? null : totalValue - priced.reduce((s, p) => s + p.costBasis, 0);
+  const totalValue = priced.length ? priced.reduce((sum, p) => safeAdd(sum, p.marketValue ?? 0), 0) : null;
+  const totalUnrealized = totalValue === null ? null : safeAdd(totalValue, -priced.reduce((s, p) => safeAdd(s, p.costBasis), 0));
 
   for (const p of positions) {
     p.weightBp =
       totalValue === null || p.marketValue === null || totalValue === 0
         ? null
-        : roundDiv(p.marketValue * 10000, totalValue);
+        : multiplyDivideRound(p.marketValue, 10000, totalValue);
   }
 
   return {
@@ -408,12 +451,12 @@ export function cashBalance(transactions: Transaction[], openingCash: number, en
   const valid = transactions.filter((t) => !t.deletedAt);
   const invested = valid
     .filter((t) => t.type === 'buy')
-    .reduce((sum, t) => sum + transactionNet(t), 0);
+    .reduce((sum, t) => safeAdd(sum, transactionNet(t)), 0);
   const returned = valid
     .filter((t) => t.type === 'sell')
-    .reduce((sum, t) => sum + transactionNet(t), 0);
+    .reduce((sum, t) => safeAdd(sum, transactionNet(t)), 0);
   return {
-    cash: enabled ? openingCash - invested + returned : null,
+    cash: enabled ? safeAdd(safeAdd(openingCash, -invested), returned) : null,
     invested,
     returned,
   };
@@ -423,7 +466,7 @@ export function cashBalance(transactions: Transaction[], openingCash: number, en
 export function realizedBetween(ledger: Ledger, from: string | null, to: string | null): number {
   return ledger.sells
     .filter((s) => (from ? s.date >= from : true) && (to ? s.date <= to : true))
-    .reduce((sum, s) => sum + s.realizedPnl, 0);
+    .reduce((sum, s) => safeAdd(sum, s.realizedPnl), 0);
 }
 
 export function daysBetween(fromIso: string, toIso: string): number {
