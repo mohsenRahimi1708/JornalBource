@@ -1,0 +1,20 @@
+{
+  "name": "تحلیل‌یار — دفترچه معاملات بورس تهران",
+  "short_name": "تحلیل‌یار",
+  "description": "ثبت معاملات، محاسبه سود، تحلیل رفتار و دفترچه معاملاتی برای بورس تهران و فرابورس",
+  "lang": "fa",
+  "dir": "rtl",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0b1120",
+  "theme_color": "#2563eb",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
